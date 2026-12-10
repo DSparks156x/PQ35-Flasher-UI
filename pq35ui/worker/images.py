@@ -9,6 +9,7 @@ from flasher.controllers.registry import get_family
 HALDEX = "haldex-gen4"
 EPS = "pq-eps"
 BCM = "pq-bcm"
+ABS = "mk60ec1"
 
 # (key, label, start, end, hint).
 PRESETS = {
@@ -67,6 +68,8 @@ DATASET_CRC_MARKER = bytes.fromhex("78563412")
 def inspect_image(path: str, family: str = None, ecu_part: str = None,
                   ecu_version: str = None, driver: str = None) -> dict:
     """What is this file, is it intact, and does it belong to the connected ECU?"""
+    if family == ABS:
+        return _inspect_abs_sgo(path, ecu_part)
     data = Path(path).read_bytes()
     guessed = guess_family(data)
     result = {
@@ -477,9 +480,40 @@ def _option(family, data, preset, correct_checksum, simulator_mode):
     return option
 
 
+def _inspect_abs_sgo(path, ecu_part):
+    from .sgo import inspect_mk60ec1_sgo
+
+    if Path(path).suffix.lower() != ".sgo":
+        raise ValueError("Choose an MK60EC1 .sgo package for the ABS demo.")
+    sgo = inspect_mk60ec1_sgo(path)
+    part, version = sgo["part"], sgo["version"]
+    checks = [
+        {"key": "family", "ok": True, "label": "MK60EC1 SGO",
+         "detail": f"{part} · {version}", "level": "ok"},
+        {"key": "scope", "ok": True, "label": "Full application only",
+         "detail": "The H46 erase covers all application sectors.", "level": "info"},
+    ]
+    if ecu_part and ecu_part.upper() != part:
+        checks.append({"key": "crossflash", "ok": False, "label": "Different part number",
+                       "detail": f"Demo module {ecu_part} · image {part}", "level": "error"})
+    return {"path": str(Path(path).resolve()), "name": Path(path).name,
+            "size": sgo["size"], "sha256": sgo["sha256"], "guessed_family": ABS,
+            "part_numbers": [part], "checks": checks, "metadata": sgo,
+            "firmware": {"part": part, "version": version}}
+
+
 def plan_flash(path: str, family: str, reference: str = None, correct_checksum=False,
                simulator_mode=False, ecu_version=None, patched_from: str = None,
                recovery=False) -> dict:
+    if family == ABS:
+        sgo = _inspect_abs_sgo(path, None)["metadata"]
+        start = sgo["app_base"]
+        size = sgo["app_length"]
+        return {"family": ABS, "recommended": "full",
+                "reason": "The H46 erase covers all application sectors.",
+                "options": [{"key": "full", "label": "Full application (demo)",
+                             "start": start, "end": start + size - 1, "size": size,
+                             "valid": True, "hint": "Simulates the application transfer from the SGO."}]}
     data = Path(path).read_bytes()
     if family == BCM:
         return _plan_bcm(data, reference)

@@ -16,11 +16,17 @@ from pathlib import Path
 
 from flasher.controllers.registry import get_family, parse_module, family_for_module
 
-HALDEX, EPS, BCM = "haldex-gen4", "pq-eps", "pq-bcm"
+HALDEX, EPS, BCM, ABS = "haldex-gen4", "pq-eps", "pq-bcm", "mk60ec1"
+ABS_FAMILY = {
+    "name": ABS, "label": "MK60EC1 ABS/ESC", "module": 0x03, "alias": "abs",
+    "operations": ["flash", "identify"], "part_prefixes": ["1K0907379"],
+    "can_flash": True, "can_backup": False, "can_log": False, "has_dtc": False,
+}
 DEFAULT_IDENTITY = {
     HALDEX: ("0BR907554A", "6816", "Haldex 4Motion"),
     EPS: ("1K0909144R", "3501", "EPS_ZFLS Kl.3"),
     BCM: ("8P0907063E", "0575", "Bordnetz-SG"),
+    ABS: ("1K0907379CC", "0175", "MK60EC1 ABS/ESC"),
     "engine": ("1K0907115J", "0030", "2.0l R4/4V TFSI"),
     "transmission": ("02E927770AL", "0260", "GSG DSG AG6"),
 }
@@ -93,6 +99,8 @@ class DemoModule:
                 if firmware:
                     part, version = firmware
         history = self._history(family)
+        if family == ABS:
+            part, version = history.get("part", part), history.get("version", version)
         return {
             "software_part_number": part, "part_number": part, "sw_version": version,
             "firmware_revision": version, "system_desc": desc + " (demo)",
@@ -160,6 +168,14 @@ class DemoModule:
                 identity["in_bootloader"] = False
                 entry.update(status="ok", identity=identity)
             results.append(entry)
+        if not any(entry["family"] == ABS for entry in results):
+            identity = self.identity(ABS)
+            in_loader = bool(stuck & {"abs", "esp", ABS})
+            identity["in_bootloader"] = in_loader
+            if in_loader:
+                identity.update(sw_version="", system_desc="Bootloader (demo)")
+            results.append({"family": ABS, "module": ABS_FAMILY["module"],
+                            "status": "bootloader" if in_loader else "ok", "identity": identity})
         self.server.progress("SCAN", 100, "Done")
         return results
 
@@ -258,7 +274,8 @@ class DemoModule:
             from .scan import annotate
             return {"operation": "scan", "exit_code": 0, "demo": True,
                     "result": annotate(self.scan(), gateway), "gateway": gateway}
-        family = family_for_module(parse_module(params["module"])).name
+        module = str(params["module"]).lower()
+        family = ABS if module == ABS_FAMILY["alias"] else family_for_module(parse_module(module)).name
         operation = params["operation"]
         started = time.monotonic()
         result = {"operation": operation, "exit_code": 0, "argv": ["(demo)"], "out": params.get("out"),
@@ -307,6 +324,8 @@ class DemoModule:
     def _flash(self, family, params):
         if family == BCM:
             return self._flash_bcm(family, params)
+        if family == ABS:
+            return self._flash_abs(params)
         patches = get_family(family).patches()
         prepared = patches.prepare_image(
             params["input"], params["start"], params["end"],
@@ -352,6 +371,34 @@ class DemoModule:
                                commit_outcome="acknowledged", recovery_required=False,
                                recovery_mode=params.get("recovery", False),
                                application=self.identity(family), demo=True)}
+
+    def _flash_abs(self, params):
+        from .images import _inspect_abs_sgo
+
+        image = _inspect_abs_sgo(params["input"], None)["metadata"]
+        start, size = image["app_base"], image["app_length"]
+        end = start + size - 1
+        if (params["start"], params["end"]) != (start, end):
+            raise ValueError("The ABS demo requires the full application from the SGO.")
+        metadata = {"start_addr": start, "end_addr": end,
+                    "size": size, "part_number": image["part"],
+                    "sw_version": image["version"], "demo": True}
+        if params.get("dry_run"):
+            return {"result": dict(metadata, status="validated", dry_run=True)}
+
+        self._progress("ERASING", 5, 25, 1, lambda _fraction: "Simulating application erase", steps=4)
+        self._transfer("WRITING", 25, 90, size, 4)
+        self.server.progress("VERIFYING", 94, "Simulating application verification")
+        self._sleep(0.6)
+        history = self._history(ABS)
+        history.update(part=image["part"], version=image["version"],
+                       attempts=history["attempts"] + 1, successes=history["successes"] + 1,
+                       date=time.strftime("%Y-%m-%d"))
+        self._save_history(ABS, history)
+        self.server.progress("COMPLETE", 100, "ABS demo flash complete")
+        return {"result": dict(metadata, status="ok", checksum_verified=True, boot_verified=True,
+                               commit_outcome="acknowledged", recovery_required=False,
+                               application=self.identity(ABS))}
 
     def _flash_bcm(self, family, params):
         """Pretend BCM flash: by 16 KiB sector, no patches module. Mirrors the real

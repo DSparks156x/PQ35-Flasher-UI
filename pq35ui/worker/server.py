@@ -60,6 +60,7 @@ FAMILY_LABELS = {
     "haldex-gen4": "Haldex Gen4 (AWD)",
     "pq-eps": "EPS steering rack",
     "pq-bcm": "BCM",
+    "mk60ec1": "MK60EC1 ABS/ESC",
 }
 
 
@@ -331,14 +332,14 @@ class Server:
 
     def families(self):
         from flasher.controllers.registry import FAMILIES
-        return [{
+        families = [{
             "name": family.name,
             "label": FAMILY_LABELS.get(family.name, family.name),
             "module": family.module,
             "alias": family.module_aliases[0],
             "operations": sorted(family.operations),
             "part_prefixes": list(family.part_prefixes),
-            "can_flash": family.supports("flash") and (
+            "can_flash": family.supports("flash") and family.name != "mk60ec1" and (
                 family.name != "pq-bcm" or flasher_has_flag("--bcm-sector")),
             "read_pageff": family.name == "pq-bcm" and flasher_has_flag(PAGEFF_FLAG),
             "can_backup": family.name == "pq-bcm" and family.supports("backup")
@@ -347,6 +348,11 @@ class Server:
             "can_log": family.supports("log"),
             "has_dtc": family.supports("dtc"),
         } for family in FAMILIES]
+        if os.environ.get("PQ35_DEMO"):
+            from .demo import ABS_FAMILY
+            families = [family for family in families if family["name"] != ABS_FAMILY["name"]]
+            families.append(ABS_FAMILY.copy())
+        return families
 
     def haldex_checksums(self, path):
         from flasher.controllers.haldex_gen4.patches import application_checksums, IMAGE_SIZE
@@ -384,6 +390,11 @@ class Server:
         if adapter["adapter"] == "demo":
             from .demo import DemoModule
             return DemoModule(self, self.data_dir).run(params)
+        if operation == "flash":
+            from flasher.controllers.registry import parse_module
+            module = str(params["module"]).strip().lower()
+            if module in ("abs", "esp", "mk60ec1", "bremse") or parse_module(module) == 0x03:
+                raise WorkerError("MK60EC1 ABS flashing is available in demo mode only.")
         if operation == "pageff" and not flasher_has_flag(PAGEFF_FLAG):
             raise WorkerError("This flasher build has no BCM page FF read (--read-bcm-pageff) yet. "
                               "Update the flasher submodule, then restart the app.")

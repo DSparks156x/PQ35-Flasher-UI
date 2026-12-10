@@ -12,6 +12,7 @@ block or low-address records they carry are left out. Gen2 (<3000) datasets
 are refused. Only PQ35 EPS racks are accepted. Other controllers' SGOs (for example
 5N1909144 PQ46 racks, whose sections lie above 0x60000) are refused.
 """
+import hashlib
 import re
 import struct
 from pathlib import Path
@@ -58,18 +59,27 @@ def _bcb(payload: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
-def sections(data: bytes) -> list:
+def sections(data: bytes, *, strict=False) -> list:
     if not data.startswith(MAGIC):
         raise ValueError("Not an SGO file")
     meta_start = _w32(data, 0x29)
     total = _w32(data, 0x2D)
     pos = meta_start + _w32(data, meta_start) + 4
+    if strict and not (0x31 <= meta_start < pos <= total <= len(data)):
+        raise ValueError("Invalid SGO metadata bounds")
     result = []
     while pos < min(total, len(data)):
+        if strict and pos + 0x19 > total:
+            raise ValueError("Truncated SGO section header")
         address, length, packed = _w24(data, pos), _w24(data, pos + 4), data[pos + 3]
         size = _w32(data, pos + 0x15)
+        if strict and (not length or pos + 0x19 + size > total):
+            raise ValueError(f"Invalid SGO section bounds at {address:#x}")
         blob = bytes(b ^ 0xFF for b in data[pos + 0x19:pos + 0x19 + size])
-        result.append((address, _bcb(blob, length) if packed == 1 else blob[:length]))
+        payload = _bcb(blob, length) if packed == 1 else blob[:length]
+        if strict and len(payload) != length:
+            raise ValueError(f"Truncated SGO section at {address:#x}")
+        result.append((address, payload))
         pos += 0x19 + size
         if len(result) > 512:
             raise ValueError("Implausible SGO: too many sections")
@@ -129,3 +139,79 @@ def convert_eps(path: str, out: str) -> dict:
     Path(out).write_bytes(bytes(image))
     return {"out": str(Path(out).resolve()), "sections": len(parts),
             "source_name": header_name(data), "part": part.group().decode()}
+
+
+# MK60EC1 ABS SGOs use the same SGML container, but their sections are in a
+# different address space from EPS firmware. This reader only reports metadata;
+# it deliberately does not produce a flattened image or write the input.
+MK60EC1_PART = re.compile(r"(?<![A-Z0-9])1K0907379(BS|CC)(?![A-Z0-9])", re.I)
+MK60EC1_APP_BASE = 0x610000
+
+
+def inspect_mk60ec1_sgo(path: str) -> dict:
+    """Validate and describe an offline MK60EC1 BS/CC SGO without modifying it.
+
+    `sections` reports the original address ranges. `app_*` describes the main
+    application section at 0x610000; other regions remain independently listed.
+    Raises ValueError with a user-facing explanation for unsuitable input.
+    """
+    source = Path(path)
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"Cannot read the selected SGO: {exc}") from exc
+    if not data.startswith(MAGIC):
+        raise ValueError("Selected file is not an SGO container.")
+
+    # The XOR-decoded header carries the canonical SGML filename and version.
+    # Also inspect the user-supplied basename as fallback for stripped headers.
+    decoded_header = bytes(b ^ 0xFF for b in data[:0x400]).decode("ascii", "ignore")
+    candidates = [decoded_header, source.name]
+    matches = [MK60EC1_PART.search(candidate.upper()) for candidate in candidates]
+    matches = [match for match in matches if match]
+    if not matches:
+        raise ValueError("Selected SGO is not a recognized 1K0907379BS/CC MK60EC1 file.")
+    variants = {match.group(1).upper() for match in matches}
+    if len(variants) != 1:
+        raise ValueError("SGO filename and embedded part number disagree.")
+    variant = variants.pop()
+    version_match = re.search(r"1K0907379(?:BS|CC)_([0-9]{4})", decoded_header, re.I)
+    if not version_match:
+        version_match = re.search(r"1K0907379(?:BS|CC)_([0-9]{4})", source.name, re.I)
+    if not version_match:
+        raise ValueError("The MK60EC1 SGO does not include a recognizable four-digit version.")
+
+    try:
+        parts = sections(data, strict=True)
+    except (IndexError, struct.error, ValueError) as exc:
+        raise ValueError(f"The MK60EC1 SGO section table is invalid: {exc}") from exc
+    if not parts:
+        raise ValueError("The MK60EC1 SGO contains no firmware sections.")
+    app_parts = [(address, payload) for address, payload in parts
+                 if address == MK60EC1_APP_BASE]
+    if len(app_parts) != 1:
+        raise ValueError("The MK60EC1 SGO must contain one main application section at 0x610000.")
+
+    regions = []
+    for address, payload in parts:
+        if address == 0x600:
+            name = "ram_driver"
+        elif address == MK60EC1_APP_BASE:
+            name = "application"
+        elif address == 0xA02000:
+            name = "data_flash"
+        else:
+            name = "metadata"
+        regions.append({"address": address, "length": len(payload), "region": name})
+
+    return {
+        "kind": "mk60ec1",
+        "source_name": source.name,
+        "part": f"1K0907379{variant}",
+        "version": version_match.group(1),
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "app_base": MK60EC1_APP_BASE,
+        "app_length": len(app_parts[0][1]),
+        "sections": regions,
+    }
