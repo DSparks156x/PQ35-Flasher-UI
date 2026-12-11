@@ -10,6 +10,7 @@ HALDEX = "haldex-gen4"
 EPS = "pq-eps"
 BCM = "pq-bcm"
 ABS = "mk60ec1"
+MED17 = "engine"  # Bosch MED17.5 engine ECU (module 0x01); its own checksum/geometry module
 
 # (key, label, start, end, hint).
 PRESETS = {
@@ -70,6 +71,8 @@ def inspect_image(path: str, family: str = None, ecu_part: str = None,
     """What is this file, is it intact, and does it belong to the connected ECU?"""
     if family == ABS:
         return _inspect_abs_sgo(path, ecu_part)
+    if family == MED17:
+        return _inspect_med17(path, ecu_part)
     data = Path(path).read_bytes()
     guessed = guess_family(data)
     result = {
@@ -502,6 +505,96 @@ def _inspect_abs_sgo(path, ecu_part):
             "firmware": {"part": part, "version": version}}
 
 
+def _inspect_med17(path, ecu_part):
+    """Validate a 2 MiB MED17.5 image (geometry + the on-ECU checksum gate the
+    Customer Bootloader re-checks) without modifying it. No patches module: the
+    offline medc17 tool owns the four checksum layers; this only validates."""
+    from flasher.controllers.med17 import checksums as cs
+
+    data = Path(path).read_bytes()
+    checks = []
+
+    def add(key, ok, label, detail="", level=None):
+        checks.append({"key": key, "ok": ok, "label": label, "detail": detail,
+                       "level": level or ("ok" if ok else "error")})
+
+    result = {"path": str(Path(path).resolve()), "name": Path(path).name,
+              "size": len(data), "sha256": hashlib.sha256(data).hexdigest().upper(),
+              "guessed_family": MED17, "part_numbers": _part_numbers(data), "checks": checks}
+    if len(data) != cs.IMAGE_SIZE:
+        add("size", False, "Wrong size",
+            f"{len(data)} bytes; a MED17 image is {cs.IMAGE_SIZE // 1024} KiB (2 MiB).")
+        return result
+    add("size", True, "Size OK", f"{len(data) // 1024} KiB (2 MiB)")
+
+    results = cs.validate_checksums(data)
+    if not results:
+        add("checksums", False, "Not a MED17 image", "No Bosch block anchors found.")
+        return result
+    bad = [c for c in results if not c.valid]
+    if bad:
+        add("checksums", False, "Internal checksums wrong",
+            f"{len(bad)} of {len(results)} structures invalid: "
+            + ", ".join(f"{c.block_name}/{c.algorithm}" for c in bad))
+        result["correctable"] = True  # the medc17 tool / --correct-checksum can repair these
+    else:
+        add("checksums", True, "Internal checksums valid",
+            f"{len(results)} block structures OK (the bootloader will accept this)")
+
+    # A MED17 image carries both the hardware/base number (e.g. 8P0907115Q) and
+    # the vehicle part (e.g. 8J0907115AE). Report every one; the real flash gate
+    # (med17.flash.validate_controller) enforces the 8J0907115xx match on the ECU.
+    parts = []
+    for m in re.finditer(rb"[0-9A-Z]{3}907115[0-9A-Z]{0,3}", data):
+        found = m.group().decode()
+        if found not in parts:
+            parts.append(found)
+    part = parts[-1] if parts else None
+    if parts:
+        add("part", True, "ECU part " + ", ".join(parts), level="info")
+        result["part_numbers"] = parts
+        if ecu_part:
+            ecu = ecu_part.replace(" ", "").upper()
+            if not any(_base(ecu) == _base(p) for p in parts):
+                add("crossflash", False, "Different part number",
+                    f"Connected ECU {ecu_part} · image {', '.join(parts)}")
+    result["metadata"] = {"part": part, "parts": parts, "size": len(data), "sha256": cs.sha256(data),
+                          "image_base": cs.IMAGE_BASE,
+                          "blocks_ok": len(results) - len(bad), "blocks_total": len(results)}
+    return result
+
+
+def _plan_med17(data):
+    """Flash options for a MED17 image. Ranges are CPU addresses (0x800xxxxx);
+    the resident loader expands a range to the whole OBD sectors it covers, so
+    every option is sector-aligned. FBL / reserved / blank are not OBD-flashable
+    (BSL/BDM only) and are never offered."""
+    from flasher.controllers.med17 import checksums as cs
+
+    def opt(key, label, start, end, hint):
+        return {"key": key, "label": label, "start": start, "end": end,
+                "size": end - start + 1, "valid": True, "hint": hint}
+
+    cal_lo, cal_hi = cs.CALIBRATION_REGION
+    options = [
+        # ASW#1 + cal + ASW#0 — the full flashable application (covers code + tune).
+        opt("application", "Full application (ASW#1 + cal + ASW#0)", 0x80020000, 0x80177FFF,
+            "Every OBD application sector — covers all code and calibration changes."),
+        opt("calibration", "Calibration only", cal_lo, cal_hi,
+            "Just the tuning dataset (file 0x40000–0x7FFFF)."),
+    ]
+    for sector in cs.SECTORS:
+        if sector.obd and sector.name != "cal":
+            options.append(opt(
+                f"sector:{sector.name}", f"Sector: {sector.name}", sector.start, sector.end,
+                f"{sector.region} — file 0x{sector.start - cs.IMAGE_BASE:06X}"
+                f"..0x{sector.end - cs.IMAGE_BASE:06X}"))
+    return {"family": MED17, "recommended": "application",
+            "reason": "The resident loader erases/flashes whole OBD sectors; the full "
+                      "application covers ASW#1, calibration and ASW#0.",
+            "options": options}
+
+
 def plan_flash(path: str, family: str, reference: str = None, correct_checksum=False,
                simulator_mode=False, ecu_version=None, patched_from: str = None,
                recovery=False) -> dict:
@@ -515,6 +608,8 @@ def plan_flash(path: str, family: str, reference: str = None, correct_checksum=F
                              "start": start, "end": start + size - 1, "size": size,
                              "valid": True, "hint": "Simulates the application transfer from the SGO."}]}
     data = Path(path).read_bytes()
+    if family == MED17:
+        return _plan_med17(data)
     if family == BCM:
         return _plan_bcm(data, reference)
     if family == EPS:

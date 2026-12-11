@@ -16,7 +16,7 @@ from pathlib import Path
 
 from flasher.controllers.registry import get_family, parse_module, family_for_module
 
-HALDEX, EPS, BCM, ABS = "haldex-gen4", "pq-eps", "pq-bcm", "mk60ec1"
+HALDEX, EPS, BCM, ABS, MED17 = "haldex-gen4", "pq-eps", "pq-bcm", "mk60ec1", "engine"
 ABS_FAMILY = {
     "name": ABS, "label": "MK60EC1 ABS/ESC", "module": 0x03, "alias": "abs",
     "operations": ["flash", "identify"], "part_prefixes": ["1K0907379"],
@@ -326,6 +326,8 @@ class DemoModule:
             return self._flash_bcm(family, params)
         if family == ABS:
             return self._flash_abs(params)
+        if family == MED17:
+            return self._flash_med17(params)
         patches = get_family(family).patches()
         prepared = patches.prepare_image(
             params["input"], params["start"], params["end"],
@@ -399,6 +401,53 @@ class DemoModule:
         return {"result": dict(metadata, status="ok", checksum_verified=True, boot_verified=True,
                                commit_outcome="acknowledged", recovery_required=False,
                                application=self.identity(ABS))}
+
+    def _flash_med17(self, params):
+        """Pretend MED17 flash: no patches module (the offline medc17 tool owns the
+        checksum layers). Mirrors the real controller — a range expands to whole
+        OBD sectors, each flashed as its own segment; invalid input checksums warn
+        but flash anyway, as the resident loader does."""
+        from flasher.controllers.med17 import checksums as cs
+
+        data = Path(params["input"]).read_bytes()
+        if len(data) != cs.IMAGE_SIZE:
+            raise ValueError(f"The MED17 demo needs a {cs.IMAGE_SIZE // 1024} KiB (2 MiB) image.")
+        start, end = params["start"], params["end"]
+        sectors = cs.covering_sectors(start, end)  # raises on a non-OBD range
+        size = sum(s.end - s.start + 1 for s in sectors)
+        for result in cs.validate_checksums(data):
+            if not result.valid and not params.get("correct_checksum"):
+                self.server.progress("WARNING", 0,
+                                     f"input checksum invalid (flashing anyway): "
+                                     f"{result.block_name}/{result.algorithm}")
+        identity = self.identity(MED17)
+        metadata = {"start_addr": start, "end_addr": end, "size": size,
+                    "sectors": [s.name for s in sectors],
+                    "part_number": identity["part_number"],
+                    "sw_version": identity["sw_version"], "demo": True}
+        if params.get("dry_run"):
+            return {"result": dict(metadata, status="validated", dry_run=True)}
+
+        history = self._history(MED17)
+        history["attempts"] += 1
+        self._save_history(MED17, history)
+        for stage, percent, detail in (("CONNECTING", 5, "Opening programming session"),
+                                       ("SECURITY", 15, "FBL SecurityAccess (SA2) seed/key accepted"),
+                                       ("PROGRAMMING", 22, "Resident loader active")):
+            self.server.progress(stage, percent, detail)
+            self._sleep(0.8)
+        self._progress("ERASING", 25, 35, 1.5,
+                       lambda _fraction: "Erasing selected sectors", steps=len(sectors))
+        self._transfer("WRITING", 35, 90, size, min(12.0, max(3.0, size / 3400.0 / 4)))
+        self.server.progress("VERIFYING", 93, "Checking block checksums (0x35015001 / 0xCAFEAFFE)")
+        self._sleep(1.0)
+        history["successes"] += 1
+        history["date"] = time.strftime("%Y-%m-%d")
+        self._save_history(MED17, history)
+        self.server.progress("COMPLETE", 100, "Transfer, checksum and block verification simulated")
+        return {"result": dict(metadata, status="ok", checksum_verified=True, boot_verified=True,
+                               commit_outcome="acknowledged", recovery_required=False,
+                               application=identity, demo=True)}
 
     def _flash_bcm(self, family, params):
         """Pretend BCM flash: by 16 KiB sector, no patches module. Mirrors the real
