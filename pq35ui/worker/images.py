@@ -681,13 +681,6 @@ def _plan_eps(data, ecu_version, correct_checksum, source=None, recovery=False) 
         options.append(config)
 
         full = _option(EPS, data, presets["full"], correct_checksum, False)
-        if full["valid"] and not recovery:
-            # The flasher refuses it too: the loader's blocking whole-application
-            # erase drops the channel, the flash fails and the rack is left erased.
-            full.update(valid=False, reason=(
-                "Full EPS flashes are disabled: the loader's erase of the application "
-                "drops the connection, so the flash fails and leaves the rack erased in "
-                "its bootloader. Only Recovery may try it."))
         if full["valid"] and module is not None and module < 2901:
             full.update(valid=False, reason=(
                 f"This module runs {module}. Upgrading from firmware below 2901 needs more "
