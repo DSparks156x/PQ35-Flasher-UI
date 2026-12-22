@@ -681,10 +681,10 @@ class FlashPage(Page):
             "The BCM writes only the 16 KiB sectors that differ from this stock image. "
             "Point it at the full-span .bin the BCM currently runs."))
 
-        # BCM only: the separate RAM-driver .bin the loader stages as download #1
-        # before the first application page. A verified driver is required; the
+        # BCM and MK60E1 raw-.bin: the separate RAM-driver .bin the loader stages
+        # before erasing/programming flash. A verified driver is required; the
         # worker auto-discovers one beside the image, or it can be chosen here.
-        self.bcm_driver = None
+        self.driver_paths = {}
         self.driver_card = self.add(Card("RAM driver"))
         driver_row = QHBoxLayout()
         self.driver_button = QPushButton("Choose driver .bin…")
@@ -693,7 +693,7 @@ class FlashPage(Page):
         self.driver_label = muted("Looking for the driver beside the image…")
         driver_row.addWidget(self.driver_label, 1)
         self.driver_card.add(driver_row)
-        self.driver_card.add(muted(
+        self.driver_hint = self.driver_card.add(muted(
             "The BCM loader needs a separate 918-byte RAM driver (driver_ram_003800.bin) "
             "staged before any application page. Put it next to the image, or choose it here. "
             "Flashing is blocked until a verified driver is available."))
@@ -807,11 +807,14 @@ class FlashPage(Page):
             self.load(self.path)
 
     def _choose_driver(self):
+        family = self.family_name()
+        title = "Choose MK60E1 RAM flash driver" if family == ABS_E1 else "Choose BCM RAM driver"
         path, _ = QFileDialog.getOpenFileName(
-            self, "Choose BCM RAM driver", "", "Driver images (*.bin)")
+            self, title, "", "Driver images (*.bin)")
         if not path:
             return
-        self.bcm_driver = path
+        if family:
+            self.driver_paths[family] = path
         if self.path:
             # Re-inspect so the chosen driver is verified and the badge updates.
             self.load(self.path)
@@ -821,14 +824,18 @@ class FlashPage(Page):
     def _set_driver_status(self):
         """Reflect the inspection's driver check on the Flash page."""
         info = (self.inspection or {}).get("driver") or {}
-        if info.get("found"):
+        if info.get("embedded"):
+            self.driver_label.setText("Embedded in SGO (section 0)")
+        elif info.get("found"):
             self.driver_label.setText(f"Verified: {Path(info['path']).name}")
         elif info.get("explicit"):
             self.driver_label.setText(info.get("error") or "Driver file failed verification.")
         elif self.inspection is not None:
             self.driver_label.setText("No verified driver found — choose the driver .bin.")
         else:
-            self.driver_label.setText("Looking for the driver beside the image…")
+            chosen = self.driver_paths.get(self.family_name())
+            self.driver_label.setText(
+                Path(chosen).name if chosen else "Looking for the driver beside the image…")
 
     def refresh(self):
         family = self.state.family
@@ -837,7 +844,22 @@ class FlashPage(Page):
         self.simulator.setVisible(self.family_name() == HALDEX)
         self.no_backup.setVisible(self.family_name() in BACKUP_FAMILIES)
         self.reference_card.setVisible(self.family_name() == BCM)
-        self.driver_card.setVisible(self.family_name() == BCM)
+        is_e1_sgo = self.family_name() == ABS_E1 and str(self.path or "").lower().endswith(".sgo")
+        show_driver = self.family_name() == BCM or (self.family_name() == ABS_E1 and not is_e1_sgo)
+        self.driver_card.setVisible(show_driver)
+        if self.family_name() == ABS_E1:
+            self.driver_hint.setText(
+                "MK60E1 raw .bin flashes need the separate 1004-byte RAM flash driver "
+                "(mk60e1_flash_driver.bin) uploaded to 0x000388 before erasing/programming flash. "
+                "Put it next to the image, or choose it here. Flashing is blocked until a verified "
+                "driver is available (.sgo packages already embed the driver).")
+        else:
+            self.driver_hint.setText(
+                "The BCM loader needs a separate 918-byte RAM driver (driver_ram_003800.bin) "
+                "staged before any application page. Put it next to the image, or choose it here. "
+                "Flashing is blocked until a verified driver is available.")
+        if show_driver:
+            self._set_driver_status()
         patchable = (self.family_name() == EPS and bool(self.inspection)
                      and self.inspection.get("guessed_family") == EPS)
         self.patch_row.setVisible(patchable)
@@ -878,7 +900,7 @@ class FlashPage(Page):
             driver_error = next((c for c in errors if c["key"] == "driver"), None)
             if driver_error:
                 return (driver_error.get("detail")
-                        or "The BCM RAM driver is missing or failed verification. Choose a "
+                        or "The RAM flash driver is missing or failed verification. Choose a "
                            "verified driver .bin before flashing.")
             if any(c["key"] == "crossflash" for c in self.inspection["checks"]):
                 return ("This image is for a different part number (a crossflash). Allow it under "
@@ -986,7 +1008,7 @@ class FlashPage(Page):
         self.state.offline("inspect_image", {"path": path, "family": family,
                                              "ecu_part": self.state.part() or None,
                                              "ecu_version": (self.state.identity or {}).get("sw_version"),
-                                             "driver": self.bcm_driver if family == BCM else None},
+                                             "driver": self.driver_paths.get(family) if family in (BCM, ABS_E1) else None},
                            self._inspected, lambda e: self._file_error(e))
 
     def _file_error(self, error):
@@ -1144,10 +1166,11 @@ class FlashPage(Page):
         if option.get("sectors"):
             # BCM flashes by 16 KiB sector; the worker builds --bcm-sector args.
             params["sectors"] = list(option["sectors"])
-        if self.family_name() == BCM:
-            # Thread the verified RAM driver through to --bcm-driver. The flash
-            # is gated on a found driver (blocking_reason), so this is present.
-            driver = (self.inspection.get("driver") or {}).get("path")
+        if self.family_name() in (BCM, ABS_E1):
+            # Thread the verified RAM driver through to --bcm-driver / --mk60e1-driver.
+            # SGO packages embed their own driver (embedded=True, path=None).
+            driver_info = self.inspection.get("driver") or {}
+            driver = driver_info.get("path") if not driver_info.get("embedded") else None
             if driver:
                 params["driver"] = driver
         if self.family_name() == ABS and (self.state.adapter or {}).get("adapter") == "demo":

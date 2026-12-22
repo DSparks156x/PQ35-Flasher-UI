@@ -439,11 +439,16 @@ class Server:
             argv += ["--out", out]
         elif operation == "flash":
             argv += ["--input", params["input"]]
-            # A BCM flash stages a verified RAM driver as download #1; the UI
-            # resolves and verifies its path (image inspection) and threads it
-            # here. Haldex/EPS flashes never carry a driver.
+            # BCM and MK60E1 raw-.bin flashes stage a verified RAM driver first;
+            # the UI resolves and verifies its path (image inspection) and threads
+            # it here. Haldex/EPS/SGO flashes never carry a separate driver.
             if params.get("driver"):
-                argv += ["--bcm-driver", params["driver"]]
+                driver_flag = (
+                    "--mk60e1-driver"
+                    if str(params.get("module", "")).strip().lower() == "mk60e1"
+                    else "--bcm-driver"
+                )
+                argv += [driver_flag, params["driver"]]
             sectors = params.get("sectors")
             if sectors:
                 # BCM flashes by 16 KiB sector (non-contiguous allowed).
