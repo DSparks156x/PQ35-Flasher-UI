@@ -141,20 +141,22 @@ def convert_eps(path: str, out: str) -> dict:
             "source_name": header_name(data), "part": part.group().decode()}
 
 
-# MK60EC1 ABS SGOs use the same SGML container, but their sections are in a
-# different address space from EPS firmware. This reader only reports metadata;
-# it deliberately does not produce a flattened image or write the input.
-MK60EC1_PART = re.compile(r"(?<![A-Z0-9])1K0907379(BS|CC)(?![A-Z0-9])", re.I)
+# MK60EC1 ABS SGOs use the same SGML container, carrying the RAM flash driver
+# (0x000600), application (0x610000), ECC (0xA02000), metadata (0xDF8xxx), and
+# commit marker (0xFFFF00).
+MK60EC1_PART = re.compile(r"(?<![A-Z0-9])(1K0907379[A-Z0-9]{1,3})(?![A-Z0-9])", re.I)
+MK60EC1_PART_VER = re.compile(r"(1K0907379[A-Z0-9]{1,3})[_ ]+([0-9]{4})", re.I)
 MK60EC1_APP_BASE = 0x610000
 
 
 def inspect_mk60ec1_sgo(path: str) -> dict:
-    """Validate and describe an offline MK60EC1 BS/CC SGO without modifying it.
+    """Validate and describe an offline MK60EC1 SGO without modifying it.
 
-    `sections` reports the original address ranges. `app_*` describes the main
-    application section at 0x610000; other regions remain independently listed.
-    Raises ValueError with a user-facing explanation for unsuitable input.
+    Verifies the SGO global checksum, per-block CRC16s, RAM driver CRC32
+    residue, required H46 sections, and the joint main+ECC CRC32 trailer.
     """
+    import zlib
+
     source = Path(path)
     try:
         data = source.read_bytes()
@@ -162,24 +164,14 @@ def inspect_mk60ec1_sgo(path: str) -> dict:
         raise ValueError(f"Cannot read the selected SGO: {exc}") from exc
     if not data.startswith(MAGIC):
         raise ValueError("Selected file is not an SGO container.")
+    if len(data) < 0x31:
+        raise ValueError("Selected SGO file is truncated.")
 
-    # The XOR-decoded header carries the canonical SGML filename and version.
-    # Also inspect the user-supplied basename as fallback for stripped headers.
-    decoded_header = bytes(b ^ 0xFF for b in data[:0x400]).decode("ascii", "ignore")
-    candidates = [decoded_header, source.name]
-    matches = [MK60EC1_PART.search(candidate.upper()) for candidate in candidates]
-    matches = [match for match in matches if match]
-    if not matches:
-        raise ValueError("Selected SGO is not a recognized 1K0907379BS/CC MK60EC1 file.")
-    variants = {match.group(1).upper() for match in matches}
-    if len(variants) != 1:
-        raise ValueError("SGO filename and embedded part number disagree.")
-    variant = variants.pop()
-    version_match = re.search(r"1K0907379(?:BS|CC)_([0-9]{4})", decoded_header, re.I)
-    if not version_match:
-        version_match = re.search(r"1K0907379(?:BS|CC)_([0-9]{4})", source.name, re.I)
-    if not version_match:
-        raise ValueError("The MK60EC1 SGO does not include a recognizable four-digit version.")
+    stored_global = _w32(data, 0x15)
+    computed_global = ((sum(data[:0x15]) + sum(data[0x19:])) - 1) & 0xFFFFFFFF
+    if stored_global != computed_global:
+        raise ValueError(
+            f"SGO global checksum mismatch: stored 0x{stored_global:08X} != computed 0x{computed_global:08X}")
 
     try:
         parts = sections(data, strict=True)
@@ -187,10 +179,71 @@ def inspect_mk60ec1_sgo(path: str) -> dict:
         raise ValueError(f"The MK60EC1 SGO section table is invalid: {exc}") from exc
     if not parts:
         raise ValueError("The MK60EC1 SGO contains no firmware sections.")
-    app_parts = [(address, payload) for address, payload in parts
-                 if address == MK60EC1_APP_BASE]
-    if len(app_parts) != 1:
-        raise ValueError("The MK60EC1 SGO must contain one main application section at 0x610000.")
+
+    # Check stored per-block CRC16 (low 16 bits of CRC32 over decoded payload).
+    pos = _w32(data, 0x29) + _w32(data, _w32(data, 0x29)) + 4
+    for address, payload in parts:
+        stored_crc16 = int.from_bytes(data[pos + 19:pos + 21], "big")
+        enc_len = _w32(data, pos + 0x15)
+        calc_crc16 = zlib.crc32(payload) & 0xFFFF
+        if calc_crc16 != stored_crc16:
+            raise ValueError(
+                f"SGO block checksum mismatch at 0x{address:06X}: "
+                f"stored 0x{stored_crc16:04X} != computed 0x{calc_crc16:04X}")
+        pos += 0x19 + enc_len
+
+    by_addr = {address: payload for address, payload in parts}
+    for required, label in (
+        (0x000600, "RAM flash driver (0x000600)"),
+        (MK60EC1_APP_BASE, "main application (0x610000)"),
+        (0xA02000, "ECC block (0xA02000)"),
+        (0xFFFF00, "commit block (0xFFFF00)"),
+    ):
+        if required not in by_addr:
+            raise ValueError(f"The MK60EC1 SGO is missing the {label} section.")
+
+    ram_payload = by_addr[0x000600]
+    if len(ram_payload) < 8 or (zlib.crc32(ram_payload) & 0xFFFFFFFF) != 0x2144DF1C:
+        raise ValueError("The MK60EC1 SGO RAM driver CRC32 residue check failed.")
+
+    main_payload = by_addr[MK60EC1_APP_BASE]
+    ecc_payload = by_addr[0xA02000]
+    if len(ecc_payload) < 8:
+        raise ValueError("The MK60EC1 SGO ECC block is truncated.")
+    joint_stored = int.from_bytes(ecc_payload[-4:], "little")
+    joint_computed = zlib.crc32(main_payload + ecc_payload[:-4]) & 0xFFFFFFFF
+
+    # Prefer the part/version embedded in the flashed 0xDF801E/0xDF8103 data
+    # sections (which is what the ECU reports after flashing), then filename,
+    # then the SGML IDENT header.
+    ident_text = b"".join(by_addr.get(a, b"") for a in (0xDF801E, 0xDF8103)).decode("ascii", "ignore")
+    decoded_header = bytes(b ^ 0xFF for b in data[:0x400]).decode("ascii", "ignore")
+    part = version = None
+    for text in (ident_text, source.name, decoded_header):
+        match = MK60EC1_PART_VER.search(text)
+        if match:
+            part, version = match.group(1).upper(), match.group(2)
+            break
+    if not part:
+        for text in (ident_text, source.name, decoded_header):
+            match = MK60EC1_PART.search(text)
+            if match:
+                part = match.group(1).upper()
+                break
+    if not version:
+        for text in (source.name, decoded_header):
+            ver_match = re.search(r"1K0907379[A-Z0-9]{1,3}[_ ]+([0-9]{4})", text, re.I)
+            if ver_match:
+                version = ver_match.group(1)
+                break
+    if not part:
+        raise ValueError("Selected SGO is not a recognized 1K0907379xx MK60EC1 file.")
+    if not version:
+        raise ValueError("The MK60EC1 SGO does not include a recognizable four-digit version.")
+
+    header_match = MK60EC1_PART_VER.search(decoded_header)
+    header_part = header_match.group(1).upper() if header_match else None
+    header_version = header_match.group(2) if header_match else None
 
     regions = []
     for address, payload in parts:
@@ -199,7 +252,9 @@ def inspect_mk60ec1_sgo(path: str) -> dict:
         elif address == MK60EC1_APP_BASE:
             name = "application"
         elif address == 0xA02000:
-            name = "data_flash"
+            name = "ecc"
+        elif address == 0xFFFF00:
+            name = "commit"
         else:
             name = "metadata"
         regions.append({"address": address, "length": len(payload), "region": name})
@@ -207,11 +262,100 @@ def inspect_mk60ec1_sgo(path: str) -> dict:
     return {
         "kind": "mk60ec1",
         "source_name": source.name,
-        "part": f"1K0907379{variant}",
-        "version": version_match.group(1),
+        "part": part,
+        "version": version,
+        "header_part": header_part,
+        "header_version": header_version,
         "size": len(data),
+        "total_transfer_size": sum(len(payload) for _, payload in parts),
         "sha256": hashlib.sha256(data).hexdigest(),
         "app_base": MK60EC1_APP_BASE,
-        "app_length": len(app_parts[0][1]),
+        "app_length": len(main_payload),
+        "joint_crc32_valid": joint_stored == joint_computed,
+        "joint_crc32_stored": joint_stored,
+        "joint_crc32_computed": joint_computed,
+        "sections": regions,
+    }
+
+
+MK60E1_PART = re.compile(r"(?<![A-Z0-9])(8J0(?:910|614)517[A-Z0-9]{0,3})(?![A-Z0-9])", re.I)
+MK60E1_PART_VER = re.compile(r"(8J0(?:910|614)517[A-Z0-9]{0,3})[_ ]+([0-9]{4})", re.I)
+
+
+def inspect_mk60e1_sgo(path: str) -> dict:
+    """Validate and describe an offline MK60E1 SGO (8J0910517/8J0614517)."""
+    from flasher.controllers.mk60e1.flash import (
+        RAM_DRIVER_ADDR, SGO_APP_ADDR, SGO_EEPROM_MIN, SGO_HIGH_FLASH_MIN,
+        SGO_HIGH_FLASH_MAX, SGO_LOW_FLASH_MIN, SGO_LOW_FLASH_MAX, parse_sgo,
+    )
+
+    source = Path(path)
+    parsed = parse_sgo(source)
+    blocks = parsed["blocks"]
+    by_addr = {b["addr"]: b for b in blocks}
+
+    # Ident metadata may sit in the SGML header/filename (e.g. 8J0910517A_0030)
+    # and the calibration metadata block (0xDF8173, e.g. 8J0614517G).
+    raw = source.read_bytes()
+    decoded_header = bytes(b ^ 0xFF for b in raw[:0x400]).decode("ascii", "ignore")
+    ident_text = b"".join(
+        b["payload"] for b in blocks if 0xDF8000 <= b["addr"] <= 0xDFFFFF
+    ).decode("ascii", "ignore")
+
+    part = version = None
+    for text in (source.name, parsed["header_filename"], decoded_header, ident_text):
+        match = MK60E1_PART_VER.search(text)
+        if match:
+            part, version = match.group(1).upper(), match.group(2)
+            break
+    if not part:
+        for text in (source.name, parsed["header_filename"], decoded_header, ident_text):
+            match = MK60E1_PART.search(text)
+            if match:
+                part = match.group(1).upper()
+                break
+    if not version:
+        sv = str(parsed.get("short_version", "")).strip()
+        if re.fullmatch(r"[0-9]{4}", sv):
+            version = sv
+    if not part:
+        raise ValueError("Selected SGO is not a recognized 8J0910517/8J0614517 MK60E1 file.")
+    if not version:
+        raise ValueError("The MK60E1 SGO does not include a recognizable four-digit version.")
+
+    hw_match = MK60E1_PART.search(ident_text)
+    hardware_part = hw_match.group(1).upper() if hw_match else None
+
+    regions = []
+    has_aux_encrypted = False
+    for b in blocks:
+        addr = b["addr"]
+        if addr == RAM_DRIVER_ADDR:
+            name = "ram_driver"
+        elif addr == SGO_APP_ADDR:
+            name = "application"
+        elif (SGO_LOW_FLASH_MIN <= addr <= SGO_LOW_FLASH_MAX
+              or SGO_HIGH_FLASH_MIN <= addr <= SGO_HIGH_FLASH_MAX
+              or addr >= SGO_EEPROM_MIN):
+            name = "aux_protected"
+            has_aux_encrypted = True
+        else:
+            name = "metadata"
+        regions.append({"address": addr, "length": len(b["payload"]), "region": name})
+
+    app_payload = by_addr[SGO_APP_ADDR]["payload"]
+    return {
+        "kind": "mk60e1",
+        "source_name": source.name,
+        "part": part,
+        "version": version,
+        "hardware_part": hardware_part,
+        "size": parsed["size"],
+        "total_transfer_size": sum(len(b["payload"]) for b in blocks),
+        "sha256": parsed["sha256"],
+        "sa2": parsed["sa2"],
+        "app_base": 0x10000,
+        "app_length": len(app_payload),
+        "has_aux_encrypted": has_aux_encrypted,
         "sections": regions,
     }

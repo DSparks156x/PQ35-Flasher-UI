@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from .storage import images_dir, logs_dir, patched_dir, prune_logs, timestamp
 from .widgets import Badge, Banner, Card, DropZone, FlowRow, HoldButton, ProgressPanel, h1, kib, muted, restyle
 
-HALDEX, EPS, BCM, ABS = "haldex-gen4", "pq-eps", "pq-bcm", "mk60ec1"
+HALDEX, EPS, BCM, ABS, ABS_E1 = "haldex-gen4", "pq-eps", "pq-bcm", "mk60ec1", "mk60e1"
 # Modules whose full firmware can be read back over OBD and diffed, so the Flash
 # page can require and compare against a backup. EPS and BCM can't be read back
 # in full, so flashing isn't gated on a backup for them.
@@ -954,7 +954,7 @@ class FlashPage(Page):
         was patched from (the plan diffs against it to pick the blocks)."""
         if self.state.busy:
             return
-        if str(path).lower().endswith(".sgo") and self.family_name() != ABS:
+        if str(path).lower().endswith(".sgo") and self.family_name() not in (ABS, ABS_E1):
             self.file_banner.show_message("")
             convert_sgo_then(self, path, self.family_name(), self.file_banner,
                              lambda out: self.load(out, converted=True))
@@ -1150,7 +1150,7 @@ class FlashPage(Page):
             driver = (self.inspection.get("driver") or {}).get("path")
             if driver:
                 params["driver"] = driver
-        if self.family_name() == ABS:
+        if self.family_name() == ABS and (self.state.adapter or {}).get("adapter") == "demo":
             self.result_banner.show_message("Simulating the full ABS application flash.", "info")
         else:
             self.result_banner.show_message("Flashing. Don't touch the car, the cable or this computer.", "warning")

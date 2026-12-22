@@ -10,6 +10,7 @@ HALDEX = "haldex-gen4"
 EPS = "pq-eps"
 BCM = "pq-bcm"
 ABS = "mk60ec1"
+ABS_E1 = "mk60e1"
 MED17 = "engine"  # Bosch MED17.5 engine ECU (module 0x01); its own checksum/geometry module
 
 # (key, label, start, end, hint).
@@ -71,8 +72,28 @@ def inspect_image(path: str, family: str = None, ecu_part: str = None,
     """What is this file, is it intact, and does it belong to the connected ECU?"""
     if family == ABS:
         return _inspect_abs_sgo(path, ecu_part)
+    if family == ABS_E1:
+        return _inspect_abs_e1(path, ecu_part)
     if family == MED17:
         return _inspect_med17(path, ecu_part)
+    if family == ABS_E1:
+        from flasher.controllers.mk60e1.flash import is_sgo_file
+        info = _inspect_abs_e1(path, None)["metadata"]
+        if is_sgo_file(path):
+            size = info["app_length"]
+            total = info.get("total_transfer_size") or size
+            return {"family": ABS_E1, "recommended": "full",
+                    "reason": "Packages all sections from the MK60E1 SGO (0x000388 driver, 0x610000 app, calibration, auxiliary blocks).",
+                    "options": [{"key": "full", "label": "Full SGO package",
+                                 "start": 0x10000, "end": 0x10000 + size - 1, "size": total,
+                                 "valid": True,
+                                 "hint": f"Covers all {len(info['sections'])} SGO sections (dry-run ready; live flash gated)."}]}
+        return {"family": ABS_E1, "recommended": "application",
+                "reason": "MK60E1 CPU-linear application window (0x10000..end, before upper 0xA4000 bootloader).",
+                "options": [{"key": "application", "label": "Application region",
+                             "start": info["start_addr"], "end": info["end_addr"], "size": info["size"],
+                             "valid": True,
+                             "hint": f"0x{info['start_addr']:05X}..0x{info['end_addr']:05X}"}]}
     data = Path(path).read_bytes()
     guessed = guess_family(data)
     result = {
@@ -487,22 +508,117 @@ def _inspect_abs_sgo(path, ecu_part):
     from .sgo import inspect_mk60ec1_sgo
 
     if Path(path).suffix.lower() != ".sgo":
-        raise ValueError("Choose an MK60EC1 .sgo package for the ABS demo.")
+        raise ValueError("Choose an MK60EC1 .sgo package.")
     sgo = inspect_mk60ec1_sgo(path)
     part, version = sgo["part"], sgo["version"]
     checks = [
         {"key": "family", "ok": True, "label": "MK60EC1 SGO",
-         "detail": f"{part} · {version}", "level": "ok"},
-        {"key": "scope", "ok": True, "label": "Full application only",
-         "detail": "The H46 erase covers all application sectors.", "level": "info"},
+         "detail": f"{part} · {version} ({len(sgo['sections'])} sections)", "level": "ok"},
     ]
+    correctable = False
+    if sgo["joint_crc32_valid"]:
+        checks.append({"key": "checksums", "ok": True, "label": "Internal checksums valid",
+                       "detail": f"Joint main+ECC CRC32 0x{sgo['joint_crc32_stored']:08X} OK",
+                       "level": "ok"})
+    else:
+        correctable = True
+        checks.append({
+            "key": "checksums", "ok": False, "label": "Internal checksums wrong",
+            "detail": (f"H46 joint main+ECC CRC32 is stale (stored 0x{sgo['joint_crc32_stored']:08X}, "
+                       f"computed 0x{sgo['joint_crc32_computed']:08X})."),
+            "level": "error",
+        })
+    if sgo.get("header_part") and (
+            sgo["header_part"] != part or sgo.get("header_version") != version):
+        checks.append({
+            "key": "donor_header", "ok": True, "label": "Custom SGO build",
+            "detail": (f"SGML header names {sgo['header_part']} {sgo.get('header_version') or ''}; "
+                       f"flashed data carries {part} {version}."),
+            "level": "info",
+        })
+    checks.append({
+        "key": "scope", "ok": True, "label": "Full SGO package",
+        "detail": "Stages RAM driver, erases and flashes application + ECC + metadata.",
+        "level": "info",
+    })
     if ecu_part and ecu_part.upper() != part:
-        checks.append({"key": "crossflash", "ok": False, "label": "Different part number",
-                       "detail": f"Demo module {ecu_part} · image {part}", "level": "error"})
+        checks.append({"key": "crossflash", "ok": False, "label": f"Crossflash: {part} onto {ecu_part}",
+                       "detail": f"This package is for {part}; the connected ECU is {ecu_part}.",
+                       "level": "error"})
     return {"path": str(Path(path).resolve()), "name": Path(path).name,
-            "size": sgo["size"], "sha256": sgo["sha256"], "guessed_family": ABS,
+            "size": sgo["size"], "sha256": sgo["sha256"].upper(), "guessed_family": ABS,
             "part_numbers": [part], "checks": checks, "metadata": sgo,
+            "correctable": correctable,
             "firmware": {"part": part, "version": version}}
+
+
+def _inspect_abs_e1(path, ecu_part):
+    from flasher.controllers.mk60e1.flash import (
+        APPLICATION_START, DEFAULT_LOADER, is_sgo_file, prepare_image,
+    )
+    from .sgo import inspect_mk60e1_sgo
+
+    src = Path(path)
+    if is_sgo_file(src):
+        sgo = inspect_mk60e1_sgo(str(src))
+        part, version = sgo["part"], sgo["version"]
+        checks = [
+            {"key": "family", "ok": True, "label": "MK60E1 SGO",
+             "detail": f"{part} · {version} ({len(sgo['sections'])} sections, SA2 {sgo['sa2'] or 'none'})",
+             "level": "ok"},
+            {"key": "checksums", "ok": True, "label": "SGO checksums valid",
+             "detail": "Global container checksum and per-section CRC-16 checks passed.",
+             "level": "ok"},
+        ]
+        if sgo.get("hardware_part"):
+            checks.append({
+                "key": "hw_part", "ok": True, "label": f"Embedded metadata: {sgo['hardware_part']}",
+                "detail": f"0xDF8xxx metadata names {sgo['hardware_part']} · package {part} {version}.",
+                "level": "info",
+            })
+        if sgo.get("has_aux_encrypted"):
+            checks.append({
+                "key": "aux_sections", "ok": True, "label": "Contains auxiliary protected blocks",
+                "detail": "Includes 0x604000/0x608000/0x6B0000/0x6B4000/0xE00004 alongside plaintext 0x610000 app and 0x000388 driver.",
+                "level": "info",
+            })
+        if not DEFAULT_LOADER.confirmed:
+            checks.append({
+                "key": "loader_gate", "ok": True, "label": "Live flash gated (TS1BAA00020 unconfirmed)",
+                "detail": DEFAULT_LOADER.note, "level": "warning",
+            })
+        if ecu_part:
+            ecu_prefix = ecu_part.replace(" ", "").upper()[:9]
+            if ecu_prefix not in ("8J0910517", "8J0614517"):
+                checks.append({"key": "crossflash", "ok": False,
+                               "label": f"Crossflash: {part} onto {ecu_part}",
+                               "detail": f"This package is for MK60E1 ({part}); the connected ECU is {ecu_part}.",
+                               "level": "error"})
+        hw_part = sgo.get("hardware_part")
+        part_nums = [part] + ([hw_part] if hw_part and hw_part != part else [])
+        return {"path": str(src.resolve()), "name": src.name,
+                "size": sgo["size"], "sha256": sgo["sha256"].upper(), "guessed_family": ABS_E1,
+                "part_numbers": part_nums,
+                "checks": checks, "metadata": sgo, "correctable": False,
+                "firmware": {"part": part, "version": version}}
+
+    data = src.read_bytes()
+    prepared = prepare_image(data, APPLICATION_START)
+    meta = prepared["metadata"]
+    checks = [
+        {"key": "size", "ok": True, "label": "Size OK",
+         "detail": f"{len(data) // 1024} KiB MK60E1 CPU image (0x10000..0x{meta['end_addr']:05X})",
+         "level": "ok"},
+    ]
+    if not DEFAULT_LOADER.confirmed:
+        checks.append({
+            "key": "loader_gate", "ok": True, "label": "Live flash gated (TS1BAA00020 unconfirmed)",
+            "detail": DEFAULT_LOADER.note, "level": "warning",
+        })
+    return {"path": str(src.resolve()), "name": src.name,
+            "size": len(data), "sha256": hashlib.sha256(data).hexdigest().upper(),
+            "guessed_family": ABS_E1, "part_numbers": _part_numbers(data),
+            "checks": checks, "metadata": meta}
 
 
 def _inspect_med17(path, ecu_part):
@@ -511,6 +627,24 @@ def _inspect_med17(path, ecu_part):
     offline medc17 tool owns the four checksum layers; this only validates."""
     from flasher.controllers.med17 import checksums as cs
 
+    if family == ABS_E1:
+        from flasher.controllers.mk60e1.flash import is_sgo_file
+        info = _inspect_abs_e1(path, None)["metadata"]
+        if is_sgo_file(path):
+            size = info["app_length"]
+            total = info.get("total_transfer_size") or size
+            return {"family": ABS_E1, "recommended": "full",
+                    "reason": "Packages all sections from the MK60E1 SGO (0x000388 driver, 0x610000 app, calibration, auxiliary blocks).",
+                    "options": [{"key": "full", "label": "Full SGO package",
+                                 "start": 0x10000, "end": 0x10000 + size - 1, "size": total,
+                                 "valid": True,
+                                 "hint": f"Covers all {len(info['sections'])} SGO sections (dry-run ready; live flash gated)."}]}
+        return {"family": ABS_E1, "recommended": "application",
+                "reason": "MK60E1 CPU-linear application window (0x10000..end, before upper 0xA4000 bootloader).",
+                "options": [{"key": "application", "label": "Application region",
+                             "start": info["start_addr"], "end": info["end_addr"], "size": info["size"],
+                             "valid": True,
+                             "hint": f"0x{info['start_addr']:05X}..0x{info['end_addr']:05X}"}]}
     data = Path(path).read_bytes()
     checks = []
 
@@ -600,13 +734,32 @@ def plan_flash(path: str, family: str, reference: str = None, correct_checksum=F
                recovery=False) -> dict:
     if family == ABS:
         sgo = _inspect_abs_sgo(path, None)["metadata"]
-        start = sgo["app_base"]
         size = sgo["app_length"]
+        total = sgo.get("total_transfer_size") or size
         return {"family": ABS, "recommended": "full",
-                "reason": "The H46 erase covers all application sectors.",
-                "options": [{"key": "full", "label": "Full application (demo)",
-                             "start": start, "end": start + size - 1, "size": size,
-                             "valid": True, "hint": "Simulates the application transfer from the SGO."}]}
+                "reason": "Flashes all sections from the H46 SGO (RAM driver, application, ECC, metadata).",
+                "options": [{"key": "full", "label": "Full SGO package",
+                             "start": 0x10000, "end": 0x10000 + size - 1, "size": total,
+                             "valid": True,
+                             "hint": f"Programs all {len(sgo['sections'])} SGO sections in sequence."}]}
+    if family == ABS_E1:
+        from flasher.controllers.mk60e1.flash import is_sgo_file
+        info = _inspect_abs_e1(path, None)["metadata"]
+        if is_sgo_file(path):
+            size = info["app_length"]
+            total = info.get("total_transfer_size") or size
+            return {"family": ABS_E1, "recommended": "full",
+                    "reason": "Packages all sections from the MK60E1 SGO (0x000388 driver, 0x610000 app, calibration, auxiliary blocks).",
+                    "options": [{"key": "full", "label": "Full SGO package",
+                                 "start": 0x10000, "end": 0x10000 + size - 1, "size": total,
+                                 "valid": True,
+                                 "hint": f"Covers all {len(info['sections'])} SGO sections (dry-run ready; live flash gated)."}]}
+        return {"family": ABS_E1, "recommended": "application",
+                "reason": "MK60E1 CPU-linear application window (0x10000..end, before upper 0xA4000 bootloader).",
+                "options": [{"key": "application", "label": "Application region",
+                             "start": info["start_addr"], "end": info["end_addr"], "size": info["size"],
+                             "valid": True,
+                             "hint": f"0x{info['start_addr']:05X}..0x{info['end_addr']:05X}"}]}
     data = Path(path).read_bytes()
     if family == MED17:
         return _plan_med17(data)
@@ -793,6 +946,24 @@ def eps_patch_options(path: str, current: str = None) -> dict:
     """What can be patched in ``path``. ``current`` is the image the user has
     open now (an earlier patch of ``path``); its state preselects the dialog."""
     patches = get_family(EPS).patches()
+    if family == ABS_E1:
+        from flasher.controllers.mk60e1.flash import is_sgo_file
+        info = _inspect_abs_e1(path, None)["metadata"]
+        if is_sgo_file(path):
+            size = info["app_length"]
+            total = info.get("total_transfer_size") or size
+            return {"family": ABS_E1, "recommended": "full",
+                    "reason": "Packages all sections from the MK60E1 SGO (0x000388 driver, 0x610000 app, calibration, auxiliary blocks).",
+                    "options": [{"key": "full", "label": "Full SGO package",
+                                 "start": 0x10000, "end": 0x10000 + size - 1, "size": total,
+                                 "valid": True,
+                                 "hint": f"Covers all {len(info['sections'])} SGO sections (dry-run ready; live flash gated)."}]}
+        return {"family": ABS_E1, "recommended": "application",
+                "reason": "MK60E1 CPU-linear application window (0x10000..end, before upper 0xA4000 bootloader).",
+                "options": [{"key": "application", "label": "Application region",
+                             "start": info["start_addr"], "end": info["end_addr"], "size": info["size"],
+                             "valid": True,
+                             "hint": f"0x{info['start_addr']:05X}..0x{info['end_addr']:05X}"}]}
     data = Path(path).read_bytes()
     result = patches.patch_options(data)
     firmware = eps_firmware(data)
@@ -820,6 +991,24 @@ EPS_END_MARKER = 0x5FFFC
 def eps_apply_patches(path: str, out: str, features=(), gains=None, torque_trip=None) -> dict:
     """Patch ``path`` into a new file ``out``; the source is never changed."""
     patches = get_family(EPS).patches()
+    if family == ABS_E1:
+        from flasher.controllers.mk60e1.flash import is_sgo_file
+        info = _inspect_abs_e1(path, None)["metadata"]
+        if is_sgo_file(path):
+            size = info["app_length"]
+            total = info.get("total_transfer_size") or size
+            return {"family": ABS_E1, "recommended": "full",
+                    "reason": "Packages all sections from the MK60E1 SGO (0x000388 driver, 0x610000 app, calibration, auxiliary blocks).",
+                    "options": [{"key": "full", "label": "Full SGO package",
+                                 "start": 0x10000, "end": 0x10000 + size - 1, "size": total,
+                                 "valid": True,
+                                 "hint": f"Covers all {len(info['sections'])} SGO sections (dry-run ready; live flash gated)."}]}
+        return {"family": ABS_E1, "recommended": "application",
+                "reason": "MK60E1 CPU-linear application window (0x10000..end, before upper 0xA4000 bootloader).",
+                "options": [{"key": "application", "label": "Application region",
+                             "start": info["start_addr"], "end": info["end_addr"], "size": info["size"],
+                             "valid": True,
+                             "hint": f"0x{info['start_addr']:05X}..0x{info['end_addr']:05X}"}]}
     data = Path(path).read_bytes()
     if Path(out).resolve() == Path(path).resolve():
         raise ValueError("Write the patched image to a new file, not over its source")
@@ -846,6 +1035,24 @@ def compose_state(path: str, family: str, start: int, end: int, out: str, refere
         # The BCM can't be read back and has no patches module; there is no
         # full-image on-module state to compose.
         return {"written": False, "reason": "BCM has no full-image state to compose"}
+    if family == ABS_E1:
+        from flasher.controllers.mk60e1.flash import is_sgo_file
+        info = _inspect_abs_e1(path, None)["metadata"]
+        if is_sgo_file(path):
+            size = info["app_length"]
+            total = info.get("total_transfer_size") or size
+            return {"family": ABS_E1, "recommended": "full",
+                    "reason": "Packages all sections from the MK60E1 SGO (0x000388 driver, 0x610000 app, calibration, auxiliary blocks).",
+                    "options": [{"key": "full", "label": "Full SGO package",
+                                 "start": 0x10000, "end": 0x10000 + size - 1, "size": total,
+                                 "valid": True,
+                                 "hint": f"Covers all {len(info['sections'])} SGO sections (dry-run ready; live flash gated)."}]}
+        return {"family": ABS_E1, "recommended": "application",
+                "reason": "MK60E1 CPU-linear application window (0x10000..end, before upper 0xA4000 bootloader).",
+                "options": [{"key": "application", "label": "Application region",
+                             "start": info["start_addr"], "end": info["end_addr"], "size": info["size"],
+                             "valid": True,
+                             "hint": f"0x{info['start_addr']:05X}..0x{info['end_addr']:05X}"}]}
     data = Path(path).read_bytes()
     prepared = _prepare(family, data, start, end, correct_checksum=correct_checksum,
                         simulator_mode=simulator_mode)

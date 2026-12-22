@@ -17,8 +17,8 @@ def _args(adapter: dict):
 
 
 def _family(params):
-    from flasher.controllers.registry import family_for_module, parse_module
-    return family_for_module(parse_module(params["module"]))
+    from flasher.controllers.registry import family_for_module
+    return family_for_module(params["module"])
 
 
 def run_log(server, params, open_adapter, should_stop) -> dict:

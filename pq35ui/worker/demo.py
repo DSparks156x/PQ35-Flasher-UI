@@ -275,7 +275,7 @@ class DemoModule:
             return {"operation": "scan", "exit_code": 0, "demo": True,
                     "result": annotate(self.scan(), gateway), "gateway": gateway}
         module = str(params["module"]).lower()
-        family = ABS if module == ABS_FAMILY["alias"] else family_for_module(parse_module(module)).name
+        family = ABS if module == ABS_FAMILY["alias"] else family_for_module(module).name
         operation = params["operation"]
         started = time.monotonic()
         result = {"operation": operation, "exit_code": 0, "argv": ["(demo)"], "out": params.get("out"),
@@ -378,10 +378,14 @@ class DemoModule:
         from .images import _inspect_abs_sgo
 
         image = _inspect_abs_sgo(params["input"], None)["metadata"]
-        start, size = image["app_base"], image["app_length"]
-        end = start + size - 1
-        if (params["start"], params["end"]) != (start, end):
+        size = image["app_length"]
+        valid_ranges = {
+            (0x10000, 0x10000 + size - 1),
+            (image["app_base"], image["app_base"] + size - 1),
+        }
+        if (params["start"], params["end"]) not in valid_ranges:
             raise ValueError("The ABS demo requires the full application from the SGO.")
+        start, end = params["start"], params["end"]
         metadata = {"start_addr": start, "end_addr": end,
                     "size": size, "part_number": image["part"],
                     "sw_version": image["version"], "demo": True}

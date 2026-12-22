@@ -61,6 +61,7 @@ FAMILY_LABELS = {
     "pq-eps": "EPS steering rack",
     "pq-bcm": "BCM",
     "mk60ec1": "MK60EC1 ABS/ESC",
+    "mk60e1": "MK60E1 ABS/ESC",
 }
 
 
@@ -331,7 +332,8 @@ class Server:
         }
 
     def families(self):
-        from flasher.controllers.registry import FAMILIES
+        import flasher.controllers.registry as reg
+        registered = getattr(reg, "ALL_FAMILIES", reg.FAMILIES)
         families = [{
             "name": family.name,
             "label": FAMILY_LABELS.get(family.name, family.name),
@@ -339,7 +341,7 @@ class Server:
             "alias": family.module_aliases[0],
             "operations": sorted(family.operations),
             "part_prefixes": list(family.part_prefixes),
-            "can_flash": family.supports("flash") and family.name != "mk60ec1" and (
+            "can_flash": family.supports("flash") and (
                 family.name != "pq-bcm" or flasher_has_flag("--bcm-sector")),
             "read_pageff": family.name == "pq-bcm" and flasher_has_flag(PAGEFF_FLAG),
             "can_backup": family.name == "pq-bcm" and family.supports("backup")
@@ -347,7 +349,7 @@ class Server:
             "can_check_preconditions": family.name == "pq-bcm" and flasher_has_flag(PRECONDITIONS_FLAG),
             "can_log": family.supports("log"),
             "has_dtc": family.supports("dtc"),
-        } for family in FAMILIES]
+        } for family in registered]
         if os.environ.get("PQ35_DEMO"):
             from .demo import ABS_FAMILY
             families = [family for family in families if family["name"] != ABS_FAMILY["name"]]
@@ -390,11 +392,6 @@ class Server:
         if adapter["adapter"] == "demo":
             from .demo import DemoModule
             return DemoModule(self, self.data_dir).run(params)
-        if operation == "flash":
-            from flasher.controllers.registry import parse_module
-            module = str(params["module"]).strip().lower()
-            if module in ("abs", "esp", "mk60ec1", "bremse") or parse_module(module) == 0x03:
-                raise WorkerError("MK60EC1 ABS flashing is available in demo mode only.")
         if operation == "pageff" and not flasher_has_flag(PAGEFF_FLAG):
             raise WorkerError("This flasher build has no BCM page FF read (--read-bcm-pageff) yet. "
                               "Update the flasher submodule, then restart the app.")
@@ -452,7 +449,7 @@ class Server:
                 # BCM flashes by 16 KiB sector (non-contiguous allowed).
                 for sector in sectors:
                     argv += ["--bcm-sector", hex(sector) if isinstance(sector, int) else str(sector)]
-            else:
+            elif not str(params["input"]).lower().endswith(".sgo"):
                 argv += ["--start", hex(params["start"]), "--end", hex(params["end"])]
             argv.append("--yes")
             for flag in ("correct_checksum", "simulator_mode", "recovery"):
@@ -512,6 +509,8 @@ class Server:
             if failure is None and code:
                 failure = f"BCM backup finished with exit {code}; see the backup folder."
         if failure is not None:
+            self.emit({"event": "log", "level": "error", "logger": "worker",
+                       "message": failure})
             result["error"] = failure
             if operation == "flash" and self.last_flash_result is not None:
                 result["result"] = self.last_flash_result
